@@ -2,8 +2,8 @@ const mineflayer = require('mineflayer');
 
 function createBot() {
   const bot = mineflayer.createBot({
-    host: process.env.MC_HOST || 'sereleperesenha.aternos.me',
-    port: parseInt(process.env.MC_PORT) || 41946,
+    host: process.env.MC_HOST || 'seu-servidor.aternos.me',
+    port: parseInt(process.env.MC_PORT) || 25565,
     username: process.env.MC_USER || 'BotAFK',
     auth: 'offline', // Modo pirata / offline-mode
     version: process.env.MC_VERSION || false // Deixe false para detectar automaticamente ou defina ex: '1.20.4'
