@@ -18,11 +18,23 @@ function createBot() {
     username: process.env.MC_USER || 'BotAFK',
     auth: 'offline',
     version: process.env.MC_VERSION || false,
-    physicsEnabled: false // Evita invalid_player_movement entre 26.1 -> 26.3 e EasyAuth
+    physicsEnabled: false
   });
 
+  // Workaround para bug do Mineflayer no Minecraft 26.3 (issue #4189):
+  // Permite apenas o primeiro pacote de posição do spawn e bloqueia os próximos
+  // para evitar o kick 'invalid_player_movement' por falta de client_tick_end.
+  let sentInitialPosition = false;
+  const originalWrite = bot._client.write.bind(bot._client);
+  bot._client.write = (name, params) => {
+    if (name === 'position' || name === 'position_look') {
+      if (sentInitialPosition) return;
+      sentInitialPosition = true;
+    }
+    return originalWrite(name, params);
+  };
+
   let antiAfkInterval = null;
-  let loggedIn = false;
 
   // Detecta mensagens do EasyAuth no chat
   bot.on('messagestr', (message) => {
@@ -32,8 +44,6 @@ function createBot() {
       setTimeout(() => bot.chat(`/register ${password} ${password}`), 1500);
     } else if (msg.includes('/login')) {
       setTimeout(() => bot.chat(`/login ${password}`), 1500);
-    } else if (msg.includes('logged in') || msg.includes('logado') || msg.includes('registered') || msg.includes('registrado')) {
-      loggedIn = true;
     }
   });
 
@@ -42,16 +52,11 @@ function createBot() {
 
     if (antiAfkInterval) clearInterval(antiAfkInterval);
 
-    // Aguarda 5 segundos para o EasyAuth autenticar antes de iniciar o anti-AFK seguro
-    setTimeout(() => {
-      antiAfkInterval = setInterval(() => {
-        if (!bot.entity) return;
-        // Balança o braço e gira levemente a cabeça sem enviar pacotes de posição/pulo
-        bot.swingArm('right');
-        const yaw = (Math.random() - 0.5) * Math.PI;
-        bot.look(yaw, 0, true);
-      }, 20000);
-    }, 5000);
+    // Balança o braço a cada 20s para manter atividade sem enviar pacotes de movimento
+    antiAfkInterval = setInterval(() => {
+      if (!bot.entity) return;
+      bot.swingArm('right');
+    }, 20000);
   });
 
   bot.on('kicked', (reason) => console.log('Expulso:', reason));
