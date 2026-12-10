@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: minecraft-afk-bot
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: MC_HOST
+        sync: false
+      - key: MC_PORT
+        value: "25565"
+      - key: MC_USER
+        value: BotAFK
+      - key: BOT_PASSWORD
+        sync: false
+      - key: MC_VERSION
+        value: ""
