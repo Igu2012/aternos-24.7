@@ -15,4 +15,6 @@ services:
       - key: BOT_PASSWORD
         sync: false
       - key: MC_VERSION
-        value: ""
+        value: "26.1"
+      - key: WEBHOOK_URL
+        sync: false
