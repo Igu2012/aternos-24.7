@@ -109,57 +109,38 @@ function startBot() {
     username: process.env.MC_USER || 'BotAFK',
     auth: 'offline',
     version: process.env.MC_VERSION || false,
-    physicsEnabled: true, // Ativa gravidade para o bot não ficar flutuando no ar (Y=105)
+    physicsEnabled: false, // Mantém desativado para evitar invalid_player_movement no Minecraft 26.3
     checkTimeoutInterval: 90 * 1000
   });
 
-  // Permite até 25 pacotes de posição para o bot cair até o chão e depois trava para evitar kick da 26.3
-  let positionPackets = 0;
-  let authSent = false;
+  // Workaround essencial para Minecraft 26.3: bloqueia pacotes de posição extras após o spawn inicial
+  let sentInitialPosition = false;
   const originalWrite = bot._client.write.bind(bot._client);
   bot._client.write = (name, params) => {
     if (name === 'position' || name === 'position_look') {
-      positionPackets++;
-      if (positionPackets > 25) {
-        bot.physicsEnabled = false;
-        return;
-      }
+      if (sentInitialPosition) return;
+      sentInitialPosition = true;
     }
     return originalWrite(name, params);
   };
 
   let antiAfkInterval = null;
 
-  // Detecta mensagens do EasyAuth no chat e exibe no log para diagnóstico
   bot.on('messagestr', (message) => {
     const cleanMsg = message.trim();
     if (cleanMsg) console.log(`[Chat] ${cleanMsg}`);
 
     const msg = cleanMsg.toLowerCase();
     if (msg.includes('/register')) {
-      authSent = true;
       setTimeout(() => bot.chat(`/register ${password} ${password}`), 1500);
     } else if (msg.includes('/login')) {
-      authSent = true;
       setTimeout(() => bot.chat(`/login ${password}`), 1500);
     }
   });
 
   bot.on('spawn', () => {
     isConnected = true;
-    positionPackets = 0;
-    bot.physicsEnabled = true;
     console.log('[Minecraft] Bot conectado e pronto!');
-
-    // Fallback de segurança: se o EasyAuth não disparar mensagem detectável em 3s, tenta logar/registrar
-    setTimeout(() => {
-      if (!authSent && isConnected && bot) {
-        bot.chat(`/login ${password}`);
-        setTimeout(() => {
-          if (isConnected && bot) bot.chat(`/register ${password} ${password}`);
-        }, 1500);
-      }
-    }, 3000);
 
     if (notifiedOffline && offlineSince) {
       const downtimeMin = Math.max(1, Math.round((Date.now() - offlineSince) / 60000));
