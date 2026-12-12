@@ -1,0 +1,16 @@
+name: Keep Render Alive
+
+on:
+  schedule:
+    # Roda a cada 5 minutos (suficiente para nunca bater os 15 min de hibernação do Render)
+    - cron: '*/5 * * * *'
+  workflow_dispatch: # Permite testar manualmente clicando em "Run workflow"
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render Web Service
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://minecraft-afk-bot-8r9m.onrender.com)
+          echo "Resposta do Render: $STATUS"
