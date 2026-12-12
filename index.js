@@ -1,47 +1,57 @@
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const mineflayer = require('mineflayer');
 
 let bot = null;
 let isConnected = false;
-let isConnecting = false;
-let offlineSince = Date.now(); // Começa contando desde que o serviço inicia
+let isChecking = false;
+let offlineSince = null;
 let notifiedOffline = false;
+let lastPingAt = new Date().toISOString();
 
-// 1. Servidor HTTP exigido pelo Render (responde ao monitor externo)
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.MC_HOST || 'seu-servidor.aternos.me';
+const MC_PORT = parseInt(process.env.MC_PORT) || 25565;
+
+// 1. Servidor HTTP com rota /health para o GitHub Actions e monitores externos
 http.createServer((req, res) => {
+  lastPingAt = new Date().toISOString();
+
+  if (req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({
+      status: 'ok',
+      botOnline: isConnected,
+      uptimeSeconds: Math.floor(process.uptime()),
+      lastPingAt
+    }));
+    return;
+  }
+
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end(isConnected ? 'Bot ONLINE no servidor!' : 'Bot verificando servidor a cada 15s...');
-}).listen(PORT, () => {
+}).listen(PORT, '0.0.0.0', () => {
   console.log(`Servidor HTTP rodando na porta ${PORT}`);
 });
 
-// 2. Auto-ping a cada 10 minutos na URL pública do Render (reforço anti-hibernação)
+// 2. Reforço interno de atividade HTTP a cada 4 minutos
 setInterval(() => {
   const externalUrl = process.env.RENDER_EXTERNAL_URL;
   if (!externalUrl) return;
-  https.get(externalUrl, (res) => {
-    console.log(`[Keep-Alive HTTP] Status: ${res.statusCode}`);
+  https.get(`${externalUrl}/health`, (res) => {
+    res.resume();
   }).on('error', () => {});
-}, 10 * 60 * 1000);
+}, 4 * 60 * 1000);
 
 // 3. Função para enviar notificação push via Webhooky
 function sendNotification(title, message, sound = 'notification_1') {
   const webhookUrl = process.env.WEBHOOK_URL;
-  if (!webhookUrl) {
-    console.log('[Webhooky] WEBHOOK_URL não configurada nas variáveis de ambiente.');
-    return;
-  }
+  if (!webhookUrl) return;
 
   try {
     const parsedUrl = new URL(webhookUrl);
-    const payload = JSON.stringify({
-      title,
-      message,
-      sound,
-      vibrate: true
-    });
+    const payload = JSON.stringify({ title, message, sound, vibrate: true });
 
     const req = https.request({
       hostname: parsedUrl.hostname,
@@ -52,10 +62,10 @@ function sendNotification(title, message, sound = 'notification_1') {
         'Content-Length': Buffer.byteLength(payload)
       }
     }, (res) => {
-      console.log(`[Webhooky] Notificação enviada ("${title}") - Status: ${res.statusCode}`);
+      console.log(`[Webhooky] "${title}" enviado - Status: ${res.statusCode}`);
     });
 
-    req.on('error', (err) => console.log('[Webhooky] Erro ao enviar:', err.message));
+    req.on('error', (err) => console.log('[Webhooky] Erro:', err.message));
     req.write(payload);
     req.end();
   } catch (err) {
@@ -63,11 +73,33 @@ function sendNotification(title, message, sound = 'notification_1') {
   }
 }
 
-// 4. Função de conexão do bot
-function connectBot() {
-  if (isConnected || isConnecting) return;
-  isConnecting = true;
+// 4. Teste rápido via TCP puro (3s) antes de iniciar o Mineflayer
+function checkServerOnline(host, port) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    socket.setTimeout(3000);
 
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+
+    socket.once('timeout', () => {
+      socket.destroy();
+      resolve(false);
+    });
+
+    socket.once('error', () => {
+      socket.destroy();
+      resolve(false);
+    });
+
+    socket.connect(port, host);
+  });
+}
+
+// 5. Inicia o bot apenas quando o servidor responder ao teste TCP
+function startBot() {
   if (bot) {
     try {
       bot.removeAllListeners();
@@ -77,34 +109,17 @@ function connectBot() {
   }
 
   const password = process.env.BOT_PASSWORD || 'SenhaForte123';
-  const host = process.env.MC_HOST || 'seu-servidor.aternos.me';
-  const port = parseInt(process.env.MC_PORT) || 25565;
+  console.log(`[Minecraft] Servidor online detectado! Entrando em ${HOST}:${MC_PORT}...`);
 
-  console.log(`[Verificação 15s] Tentando conectar em ${host}:${port}...`);
-
-  try {
-    bot = mineflayer.createBot({
-      host,
-      port,
-      username: process.env.MC_USER || 'BotAFK',
-      auth: 'offline',
-      version: process.env.MC_VERSION || false,
-      physicsEnabled: false,
-      checkTimeoutInterval: 90 * 1000
-    });
-  } catch (err) {
-    isConnecting = false;
-    console.log('Falha ao criar bot:', err.message);
-    return;
-  }
-
-  // Timeout de segurança: se demorar mais de 12s para responder (servidor offline), libera para próxima tentativa
-  const connectTimeout = setTimeout(() => {
-    if (!isConnected) {
-      isConnecting = false;
-      try { bot.end(); } catch (_) {}
-    }
-  }, 12000);
+  bot = mineflayer.createBot({
+    host: HOST,
+    port: MC_PORT,
+    username: process.env.MC_USER || 'BotAFK',
+    auth: 'offline',
+    version: process.env.MC_VERSION || false,
+    physicsEnabled: false,
+    checkTimeoutInterval: 90 * 1000
+  });
 
   // Workaround para Minecraft 26.3: bloqueia pacotes de posição extras após o spawn
   let sentInitialPosition = false;
@@ -129,12 +144,10 @@ function connectBot() {
   });
 
   bot.on('spawn', () => {
-    clearTimeout(connectTimeout);
-    isConnecting = false;
     isConnected = true;
-    console.log('Bot conectado e pronto!');
+    console.log('[Minecraft] Bot conectado e pronto!');
 
-    if (notifiedOffline) {
+    if (notifiedOffline && offlineSince) {
       const downtimeMin = Math.max(1, Math.round((Date.now() - offlineSince) / 60000));
       sendNotification(
         'Servidor Online!',
@@ -168,41 +181,50 @@ function connectBot() {
     }, 15000);
   });
 
-  const handleDisconnect = (reason) => {
-    clearTimeout(connectTimeout);
+  const onDisconnect = (reason) => {
     if (antiAfkInterval) clearInterval(antiAfkInterval);
-    if (isConnected || !offlineSince) {
+    if (isConnected && !offlineSince) {
       offlineSince = Date.now();
     }
     isConnected = false;
-    isConnecting = false;
-    console.log(`Desconectado (${reason}). Aguardando ciclo de 15s...`);
+    console.log(`[Minecraft] Desconectado (${reason}).`);
   };
 
-  bot.on('kicked', (reason) => handleDisconnect('Expulso'));
-  bot.on('error', (err) => handleDisconnect(err.message));
-  bot.on('end', () => handleDisconnect('Fim da conexão'));
+  bot.on('kicked', () => onDisconnect('Expulso'));
+  bot.on('error', (err) => onDisconnect(err.message));
+  bot.on('end', () => onDisconnect('Fim da conexão'));
 }
 
-// 5. Loop principal a cada 15 segundos: verifica se precisa conectar e checa os 2 minutos offline
-setInterval(() => {
-  if (!isConnected) {
-    if (!offlineSince) offlineSince = Date.now();
+// 6. Ciclo principal a cada 15 segundos
+async function monitorLoop() {
+  if (isConnected || isChecking) return;
+  isChecking = true;
 
-    const offlineDuration = Date.now() - offlineSince;
-    if (offlineDuration >= 120000 && !notifiedOffline) {
-      notifiedOffline = true;
-      sendNotification(
-        'Servidor Offline',
-        'O servidor está fora do ar há mais de 2 minutos. Verificando a cada 15s...',
-        'error_1'
-      );
+  try {
+    const online = await checkServerOnline(HOST, MC_PORT);
+
+    if (online) {
+      startBot();
+    } else {
+      if (!offlineSince) offlineSince = Date.now();
+
+      const offlineSeconds = Math.floor((Date.now() - offlineSince) / 1000);
+      console.log(`[Verificação 15s] Servidor offline (${offlineSeconds}s)...`);
+
+      if (offlineSeconds >= 120 && !notifiedOffline) {
+        notifiedOffline = true;
+        sendNotification(
+          'Servidor Offline',
+          'O servidor está fora do ar há mais de 2 minutos. Verificando a cada 15s...',
+          'error_1'
+        );
+      }
     }
-
-    connectBot();
+  } finally {
+    isChecking = false;
   }
-}, 15000);
+}
 
-// Envia uma notificação de confirmação ao iniciar o serviço e já tenta conectar
-sendNotification('Bot Iniciado', 'Monitoramento a cada 15s ativado no Render.', 'notification_1');
-connectBot();
+setInterval(monitorLoop, 15000);
+sendNotification('Bot Iniciado', 'Monitoramento TCP a cada 15s ativado.', 'notification_1');
+monitorLoop();
