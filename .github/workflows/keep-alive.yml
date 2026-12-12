@@ -2,15 +2,20 @@ name: Keep Render Alive
 
 on:
   schedule:
-    # Roda a cada 5 minutos (suficiente para nunca bater os 15 min de hibernação do Render)
     - cron: '*/5 * * * *'
-  workflow_dispatch: # Permite testar manualmente clicando em "Run workflow"
+  workflow_dispatch:
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
       - name: Ping Render Web Service
+        env:
+          TARGET_URL: ${{ secrets.RENDER_URL || vars.RENDER_URL }}
         run: |
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://minecraft-afk-bot-8r9m.onrender.com)
+          if [ -z "$TARGET_URL" ]; then
+            echo "Erro: Defina RENDER_URL nas Secrets ou Variables do repositório."
+            exit 1
+          fi
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$TARGET_URL/health")
           echo "Resposta do Render: $STATUS"
