@@ -18,3 +18,5 @@ services:
         value: "26.1"
       - key: WEBHOOK_URL
         sync: false
+      - key: RENDER_EXTERNAL_URL
+        sync: false
