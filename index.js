@@ -1,12 +1,10 @@
 const http = require('http');
 const https = require('https');
-const net = require('net');
-const dns = require('dns').promises;
 const mineflayer = require('mineflayer');
+const mc = require('minecraft-protocol');
 
 let bot = null;
 let isConnected = false;
-let isConnecting = false;
 let isChecking = false;
 let offlineSince = null;
 let notifiedOffline = false;
@@ -37,16 +35,7 @@ http.createServer((req, res) => {
   console.log(`Servidor HTTP rodando na porta ${PORT}`);
 });
 
-// 2. Reforço interno de atividade HTTP a cada 4 minutos
-setInterval(() => {
-  const externalUrl = process.env.RENDER_EXTERNAL_URL;
-  if (!externalUrl) return;
-  https.get(`${externalUrl}/health`, (res) => {
-    res.resume();
-  }).on('error', () => {});
-}, 4 * 60 * 1000);
-
-// 3. Função para enviar notificação push via Webhooky
+// 2. Função para enviar notificação push via Webhooky
 function sendNotification(title, message, sound = 'notification_1') {
   const webhookUrl = process.env.WEBHOOK_URL;
   if (!webhookUrl) return;
@@ -75,47 +64,34 @@ function sendNotification(title, message, sound = 'notification_1') {
   }
 }
 
-// 4. Resolve SRV (Aternos) e faz teste rápido via TCP puro (3s)
-async function resolveMinecraftAddress(host, defaultPort) {
-  try {
-    const records = await dns.resolveSrv(`_minecraft._tcp.${host}`);
-    if (records && records.length > 0) {
-      return { host: records[0].name, port: records[0].port };
-    }
-  } catch (_) {}
-  return { host, port: defaultPort };
-}
-
-async function checkServerOnline(host, port) {
-  const target = await resolveMinecraftAddress(host, port);
-
+// 3. Ping real do protocolo Minecraft (ignora proxy falso-positivo do Aternos)
+function checkMinecraftServer(host, port) {
   return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(3000);
+    const timeout = setTimeout(() => resolve({ online: false, reason: 'Timeout no ping' }), 5000);
 
-    socket.once('connect', () => {
-      socket.destroy();
-      resolve(true);
+    mc.ping({ host, port }, (err, results) => {
+      clearTimeout(timeout);
+      if (err || !results) {
+        return resolve({ online: false, reason: err ? err.message : 'Sem resposta' });
+      }
+      const desc = typeof results.description === 'string'
+        ? results.description
+        : JSON.stringify(results.description || '');
+
+      if (desc.toLowerCase().includes('offline') || results.players?.max === 0) {
+        return resolve({ online: false, reason: 'Servidor Aternos offline' });
+      }
+
+      resolve({
+        online: true,
+        version: results.version?.name || 'desconhecida'
+      });
     });
-
-    socket.once('timeout', () => {
-      socket.destroy();
-      resolve(false);
-    });
-
-    socket.once('error', () => {
-      socket.destroy();
-      resolve(false);
-    });
-
-    socket.connect(target.port, target.host);
   });
 }
 
-// Limpa com segurança qualquer instância anterior do bot
-function cleanupBot() {
-  isConnected = false;
-  isConnecting = false;
+// 4. Inicia o bot apenas quando o servidor Minecraft responder online de verdade
+function startBot() {
   if (bot) {
     try {
       bot.removeAllListeners();
@@ -123,75 +99,67 @@ function cleanupBot() {
     } catch (_) {}
     bot = null;
   }
-}
-
-// 5. Inicia o bot apenas quando o servidor responder ao teste TCP
-function startBot() {
-  if (isConnecting || isConnected) return;
-  cleanupBot();
-  isConnecting = true;
 
   const password = process.env.BOT_PASSWORD || 'SenhaForte123';
-  console.log(`[Minecraft] Servidor online detectado! Entrando em ${HOST}:${MC_PORT}...`);
+  console.log(`[Minecraft] Entrando em ${HOST}:${MC_PORT}...`);
+
+  bot = mineflayer.createBot({
+    host: HOST,
+    port: MC_PORT,
+    username: process.env.MC_USER || 'BotAFK',
+    auth: 'offline',
+    version: process.env.MC_VERSION || false,
+    physicsEnabled: true, // Ativa gravidade para o bot não ficar flutuando no ar (Y=105)
+    checkTimeoutInterval: 90 * 1000
+  });
+
+  // Permite até 25 pacotes de posição para o bot cair até o chão e depois trava para evitar kick da 26.3
+  let positionPackets = 0;
+  let authSent = false;
+  const originalWrite = bot._client.write.bind(bot._client);
+  bot._client.write = (name, params) => {
+    if (name === 'position' || name === 'position_look') {
+      positionPackets++;
+      if (positionPackets > 25) {
+        bot.physicsEnabled = false;
+        return;
+      }
+    }
+    return originalWrite(name, params);
+  };
 
   let antiAfkInterval = null;
 
-  // Timeout de segurança: se travar no meio do login por mais de 25s, libera para tentar de novo
-  const connectGuard = setTimeout(() => {
-    if (isConnecting && !isConnected) {
-      console.log('[Minecraft] Tempo limite de conexão atingido. Resetando tentativa...');
-      cleanupBot();
-    }
-  }, 25000);
-
-  try {
-    bot = mineflayer.createBot({
-      host: HOST,
-      port: MC_PORT,
-      username: process.env.MC_USER || 'BotAFK',
-      auth: 'offline',
-      version: process.env.MC_VERSION || false,
-      physicsEnabled: false,
-      checkTimeoutInterval: 90 * 1000
-    });
-  } catch (err) {
-    clearTimeout(connectGuard);
-    console.log(`[Minecraft] Falha ao criar bot: ${err.message}`);
-    cleanupBot();
-    return;
-  }
-
-  // Workaround para Minecraft 26.3: bloqueia pacotes de posição extras após o spawn
-  let sentInitialPosition = false;
-  if (bot._client && bot._client.write) {
-    const originalWrite = bot._client.write.bind(bot._client);
-    bot._client.write = (name, params) => {
-      if (name === 'position' || name === 'position_look') {
-        if (sentInitialPosition) return;
-        sentInitialPosition = true;
-      }
-      return originalWrite(name, params);
-    };
-  }
-
+  // Detecta mensagens do EasyAuth no chat e exibe no log para diagnóstico
   bot.on('messagestr', (message) => {
-    const msg = message.toLowerCase();
+    const cleanMsg = message.trim();
+    if (cleanMsg) console.log(`[Chat] ${cleanMsg}`);
+
+    const msg = cleanMsg.toLowerCase();
     if (msg.includes('/register')) {
-      setTimeout(() => {
-        if (bot && isConnected) bot.chat(`/register ${password} ${password}`);
-      }, 1500);
+      authSent = true;
+      setTimeout(() => bot.chat(`/register ${password} ${password}`), 1500);
     } else if (msg.includes('/login')) {
-      setTimeout(() => {
-        if (bot && isConnected) bot.chat(`/login ${password}`);
-      }, 1500);
+      authSent = true;
+      setTimeout(() => bot.chat(`/login ${password}`), 1500);
     }
   });
 
-  bot.once('spawn', () => {
-    clearTimeout(connectGuard);
-    isConnecting = false;
+  bot.on('spawn', () => {
     isConnected = true;
+    positionPackets = 0;
+    bot.physicsEnabled = true;
     console.log('[Minecraft] Bot conectado e pronto!');
+
+    // Fallback de segurança: se o EasyAuth não disparar mensagem detectável em 3s, tenta logar/registrar
+    setTimeout(() => {
+      if (!authSent && isConnected && bot) {
+        bot.chat(`/login ${password}`);
+        setTimeout(() => {
+          if (isConnected && bot) bot.chat(`/register ${password} ${password}`);
+        }, 1500);
+      }
+    }, 3000);
 
     if (notifiedOffline && offlineSince) {
       const downtimeMin = Math.max(1, Math.round((Date.now() - offlineSince) / 60000));
@@ -227,42 +195,36 @@ function startBot() {
     }, 15000);
   });
 
-  let disconnectedHandled = false;
   const onDisconnect = (reason) => {
-    if (disconnectedHandled) return;
-    disconnectedHandled = true;
-
-    clearTimeout(connectGuard);
     if (antiAfkInterval) clearInterval(antiAfkInterval);
-
-    if ((isConnected || isConnecting) && !offlineSince) {
+    if (isConnected && !offlineSince) {
       offlineSince = Date.now();
     }
-
+    isConnected = false;
     console.log(`[Minecraft] Desconectado (${reason}).`);
-    cleanupBot();
   };
 
-  bot.on('kicked', (reason) => onDisconnect(`Expulso: ${reason}`));
+  bot.on('kicked', (reason) => onDisconnect(`Expulso: ${JSON.stringify(reason)}`));
   bot.on('error', (err) => onDisconnect(err.message));
   bot.on('end', () => onDisconnect('Fim da conexão'));
 }
 
-// 6. Ciclo principal a cada 15 segundos
+// 5. Ciclo principal a cada 15 segundos
 async function monitorLoop() {
-  if (isConnected || isConnecting || isChecking) return;
+  if (isConnected || isChecking) return;
   isChecking = true;
 
   try {
-    const online = await checkServerOnline(HOST, MC_PORT);
+    const status = await checkMinecraftServer(HOST, MC_PORT);
 
-    if (online) {
+    if (status.online) {
+      console.log(`[Ping MC] Online (Versão: ${status.version}). Conectando...`);
       startBot();
     } else {
       if (!offlineSince) offlineSince = Date.now();
 
       const offlineSeconds = Math.floor((Date.now() - offlineSince) / 1000);
-      console.log(`[Verificação 15s] Servidor offline (${offlineSeconds}s)...`);
+      console.log(`[Verificação 15s] Servidor offline (${offlineSeconds}s) - ${status.reason}`);
 
       if (offlineSeconds >= 120 && !notifiedOffline) {
         notifiedOffline = true;
@@ -273,24 +235,11 @@ async function monitorLoop() {
         );
       }
     }
-  } catch (err) {
-    console.log(`[Monitor] Erro na verificação: ${err.message}`);
   } finally {
     isChecking = false;
   }
 }
 
-// 7. Proteção global para o Render nunca derrubar o processo por erro de rede
-process.on('uncaughtException', (err) => {
-  console.error('[Sistema] Erro não tratado capturado:', err.message);
-  cleanupBot();
-});
-
-process.on('unhandledRejection', (reason) => {
-  console.error('[Sistema] Rejeição não tratada capturada:', reason);
-  cleanupBot();
-});
-
 setInterval(monitorLoop, 15000);
-sendNotification('Bot Iniciado', 'Monitoramento TCP a cada 15s ativado.', 'notification_1');
+sendNotification('Bot Iniciado', 'Monitoramento MC a cada 15s ativado.', 'notification_1');
 monitorLoop();
