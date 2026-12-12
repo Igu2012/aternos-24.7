@@ -1,10 +1,12 @@
 const http = require('http');
 const https = require('https');
 const net = require('net');
+const dns = require('dns').promises;
 const mineflayer = require('mineflayer');
 
 let bot = null;
 let isConnected = false;
+let isConnecting = false;
 let isChecking = false;
 let offlineSince = null;
 let notifiedOffline = false;
@@ -73,8 +75,20 @@ function sendNotification(title, message, sound = 'notification_1') {
   }
 }
 
-// 4. Teste rápido via TCP puro (3s) antes de iniciar o Mineflayer
-function checkServerOnline(host, port) {
+// 4. Resolve SRV (Aternos) e faz teste rápido via TCP puro (3s)
+async function resolveMinecraftAddress(host, defaultPort) {
+  try {
+    const records = await dns.resolveSrv(`_minecraft._tcp.${host}`);
+    if (records && records.length > 0) {
+      return { host: records[0].name, port: records[0].port };
+    }
+  } catch (_) {}
+  return { host, port: defaultPort };
+}
+
+async function checkServerOnline(host, port) {
+  const target = await resolveMinecraftAddress(host, port);
+
   return new Promise((resolve) => {
     const socket = new net.Socket();
     socket.setTimeout(3000);
@@ -94,12 +108,14 @@ function checkServerOnline(host, port) {
       resolve(false);
     });
 
-    socket.connect(port, host);
+    socket.connect(target.port, target.host);
   });
 }
 
-// 5. Inicia o bot apenas quando o servidor responder ao teste TCP
-function startBot() {
+// Limpa com segurança qualquer instância anterior do bot
+function cleanupBot() {
+  isConnected = false;
+  isConnecting = false;
   if (bot) {
     try {
       bot.removeAllListeners();
@@ -107,43 +123,73 @@ function startBot() {
     } catch (_) {}
     bot = null;
   }
+}
+
+// 5. Inicia o bot apenas quando o servidor responder ao teste TCP
+function startBot() {
+  if (isConnecting || isConnected) return;
+  cleanupBot();
+  isConnecting = true;
 
   const password = process.env.BOT_PASSWORD || 'SenhaForte123';
   console.log(`[Minecraft] Servidor online detectado! Entrando em ${HOST}:${MC_PORT}...`);
 
-  bot = mineflayer.createBot({
-    host: HOST,
-    port: MC_PORT,
-    username: process.env.MC_USER || 'BotAFK',
-    auth: 'offline',
-    version: process.env.MC_VERSION || false,
-    physicsEnabled: false,
-    checkTimeoutInterval: 90 * 1000
-  });
+  let antiAfkInterval = null;
+
+  // Timeout de segurança: se travar no meio do login por mais de 25s, libera para tentar de novo
+  const connectGuard = setTimeout(() => {
+    if (isConnecting && !isConnected) {
+      console.log('[Minecraft] Tempo limite de conexão atingido. Resetando tentativa...');
+      cleanupBot();
+    }
+  }, 25000);
+
+  try {
+    bot = mineflayer.createBot({
+      host: HOST,
+      port: MC_PORT,
+      username: process.env.MC_USER || 'BotAFK',
+      auth: 'offline',
+      version: process.env.MC_VERSION || false,
+      physicsEnabled: false,
+      checkTimeoutInterval: 90 * 1000
+    });
+  } catch (err) {
+    clearTimeout(connectGuard);
+    console.log(`[Minecraft] Falha ao criar bot: ${err.message}`);
+    cleanupBot();
+    return;
+  }
 
   // Workaround para Minecraft 26.3: bloqueia pacotes de posição extras após o spawn
   let sentInitialPosition = false;
-  const originalWrite = bot._client.write.bind(bot._client);
-  bot._client.write = (name, params) => {
-    if (name === 'position' || name === 'position_look') {
-      if (sentInitialPosition) return;
-      sentInitialPosition = true;
-    }
-    return originalWrite(name, params);
-  };
-
-  let antiAfkInterval = null;
+  if (bot._client && bot._client.write) {
+    const originalWrite = bot._client.write.bind(bot._client);
+    bot._client.write = (name, params) => {
+      if (name === 'position' || name === 'position_look') {
+        if (sentInitialPosition) return;
+        sentInitialPosition = true;
+      }
+      return originalWrite(name, params);
+    };
+  }
 
   bot.on('messagestr', (message) => {
     const msg = message.toLowerCase();
     if (msg.includes('/register')) {
-      setTimeout(() => bot.chat(`/register ${password} ${password}`), 1500);
+      setTimeout(() => {
+        if (bot && isConnected) bot.chat(`/register ${password} ${password}`);
+      }, 1500);
     } else if (msg.includes('/login')) {
-      setTimeout(() => bot.chat(`/login ${password}`), 1500);
+      setTimeout(() => {
+        if (bot && isConnected) bot.chat(`/login ${password}`);
+      }, 1500);
     }
   });
 
-  bot.on('spawn', () => {
+  bot.once('spawn', () => {
+    clearTimeout(connectGuard);
+    isConnecting = false;
     isConnected = true;
     console.log('[Minecraft] Bot conectado e pronto!');
 
@@ -181,23 +227,30 @@ function startBot() {
     }, 15000);
   });
 
+  let disconnectedHandled = false;
   const onDisconnect = (reason) => {
+    if (disconnectedHandled) return;
+    disconnectedHandled = true;
+
+    clearTimeout(connectGuard);
     if (antiAfkInterval) clearInterval(antiAfkInterval);
-    if (isConnected && !offlineSince) {
+
+    if ((isConnected || isConnecting) && !offlineSince) {
       offlineSince = Date.now();
     }
-    isConnected = false;
+
     console.log(`[Minecraft] Desconectado (${reason}).`);
+    cleanupBot();
   };
 
-  bot.on('kicked', () => onDisconnect('Expulso'));
+  bot.on('kicked', (reason) => onDisconnect(`Expulso: ${reason}`));
   bot.on('error', (err) => onDisconnect(err.message));
   bot.on('end', () => onDisconnect('Fim da conexão'));
 }
 
 // 6. Ciclo principal a cada 15 segundos
 async function monitorLoop() {
-  if (isConnected || isChecking) return;
+  if (isConnected || isConnecting || isChecking) return;
   isChecking = true;
 
   try {
@@ -220,10 +273,23 @@ async function monitorLoop() {
         );
       }
     }
+  } catch (err) {
+    console.log(`[Monitor] Erro na verificação: ${err.message}`);
   } finally {
     isChecking = false;
   }
 }
+
+// 7. Proteção global para o Render nunca derrubar o processo por erro de rede
+process.on('uncaughtException', (err) => {
+  console.error('[Sistema] Erro não tratado capturado:', err.message);
+  cleanupBot();
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Sistema] Rejeição não tratada capturada:', reason);
+  cleanupBot();
+});
 
 setInterval(monitorLoop, 15000);
 sendNotification('Bot Iniciado', 'Monitoramento TCP a cada 15s ativado.', 'notification_1');
