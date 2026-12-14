@@ -64,7 +64,7 @@ function sendNotification(title, message, sound = 'notification_1') {
   }
 }
 
-// 3. Ping real do protocolo Minecraft (ignora proxy falso-positivo do Aternos)
+// 3. Ping real do protocolo Minecraft (ignora estado offline, fila e tela Loading... do Aternos)
 function checkMinecraftServer(host, port) {
   return new Promise((resolve) => {
     const timeout = setTimeout(() => resolve({ online: false, reason: 'Timeout no ping' }), 5000);
@@ -74,12 +74,24 @@ function checkMinecraftServer(host, port) {
       if (err || !results) {
         return resolve({ online: false, reason: err ? err.message : 'Sem resposta' });
       }
+
       const desc = typeof results.description === 'string'
         ? results.description
         : JSON.stringify(results.description || '');
+      const versionName = (results.version?.name || '').toLowerCase();
 
-      if (desc.toLowerCase().includes('offline') || results.players?.max === 0) {
-        return resolve({ online: false, reason: 'Servidor Aternos offline' });
+      if (
+        desc.toLowerCase().includes('offline') ||
+        versionName.includes('loading') ||
+        versionName.includes('starting') ||
+        versionName.includes('offline') ||
+        versionName.includes('queue') ||
+        results.players?.max === 0
+      ) {
+        return resolve({
+          online: false,
+          reason: `Aguardando servidor (${results.version?.name || 'offline'})`
+        });
       }
 
       resolve({
@@ -90,7 +102,7 @@ function checkMinecraftServer(host, port) {
   });
 }
 
-// 4. Inicia o bot apenas quando o servidor Minecraft responder online de verdade
+// 4. Inicia o bot apenas quando o servidor Minecraft real estiver aberto
 function startBot() {
   if (bot) {
     try {
@@ -113,7 +125,7 @@ function startBot() {
     checkTimeoutInterval: 90 * 1000
   });
 
-  // Workaround essencial para Minecraft 26.3: bloqueia pacotes de posição extras após o spawn inicial
+  // Workaround para Minecraft 26.3: bloqueia pacotes de posição extras após o spawn inicial
   let sentInitialPosition = false;
   const originalWrite = bot._client.write.bind(bot._client);
   bot._client.write = (name, params) => {
