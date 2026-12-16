@@ -64,10 +64,12 @@ function sendNotification(title, message, sound = 'notification_1') {
   }
 }
 
-// 3. Ping real do protocolo Minecraft (ignora estado offline, fila e tela Loading... do Aternos)
+// 3. Ping real mapeado para todos os estados do proxy do Aternos
 function checkMinecraftServer(host, port) {
   return new Promise((resolve) => {
-    const timeout = setTimeout(() => resolve({ online: false, reason: 'Timeout no ping' }), 5000);
+    const timeout = setTimeout(() => {
+      resolve({ online: false, reason: 'Timeout no ping (5s)' });
+    }, 5000);
 
     mc.ping({ host, port }, (err, results) => {
       clearTimeout(timeout);
@@ -75,28 +77,79 @@ function checkMinecraftServer(host, port) {
         return resolve({ online: false, reason: err ? err.message : 'Sem resposta' });
       }
 
-      const desc = typeof results.description === 'string'
+      const rawVersion = results.version?.name || '';
+      const cleanVersion = rawVersion.replace(/§[0-9a-fk-or]/gi, '').trim();
+      const versionLower = cleanVersion.toLowerCase();
+      const protocol = results.version?.protocol;
+      const maxPlayers = results.players?.max ?? 0;
+
+      const rawDesc = typeof results.description === 'string'
         ? results.description
         : JSON.stringify(results.description || '');
-      const versionName = (results.version?.name || '').toLowerCase();
+      const descLower = rawDesc.replace(/§[0-9a-fk-or]/gi, '').toLowerCase();
 
-      if (
-        desc.toLowerCase().includes('offline') ||
-        versionName.includes('loading') ||
-        versionName.includes('starting') ||
-        versionName.includes('offline') ||
-        versionName.includes('queue') ||
-        results.players?.max === 0
-      ) {
+      // Palavras-chave usadas pelo proxy do Aternos quando o servidor NÃO está pronto
+      const aternosTransitionKeywords = [
+        'offline',
+        'loading',
+        'starting',
+        'saving',
+        'stopping',
+        'preparing',
+        'restarting',
+        'queue',
+        'waiting',
+        'crashed',
+        'not found',
+        'maintenance',
+        'sleeping',
+        'hibernating'
+      ];
+
+      // Regra 1: Ícone '◌' ou reticências '...' na versão (exclusivo de telas de transição do Aternos)
+      if (rawVersion.includes('◌') || cleanVersion.endsWith('...')) {
         return resolve({
           online: false,
-          reason: `Aguardando servidor (${results.version?.name || 'offline'})`
+          reason: `Transição Aternos (${cleanVersion || 'aguardando'})`
         });
       }
 
+      // Regra 2: Palavras de estado na versão ou no MOTD
+      const matchedVersionKeyword = aternosTransitionKeywords.find((kw) => versionLower.includes(kw));
+      if (matchedVersionKeyword) {
+        return resolve({
+          online: false,
+          reason: `Status Aternos na versão: "${cleanVersion}"`
+        });
+      }
+
+      const matchedDescKeyword = aternosTransitionKeywords.find((kw) => descLower.includes(kw));
+      if (matchedDescKeyword && maxPlayers === 0) {
+        return resolve({
+          online: false,
+          reason: `Servidor fechado (${matchedDescKeyword})`
+        });
+      }
+
+      // Regra 3: Protocolo negativo/zero ou slots máximos iguais a 0
+      if (typeof protocol === 'number' && protocol <= 0) {
+        return resolve({
+          online: false,
+          reason: `Protocolo de proxy inválido (${protocol})`
+        });
+      }
+
+      if (maxPlayers <= 0) {
+        return resolve({
+          online: false,
+          reason: 'Servidor offline (0 slots disponíveis)'
+        });
+      }
+
+      // Se passou por todas as barreiras, o servidor Minecraft real está aberto!
       resolve({
         online: true,
-        version: results.version?.name || 'desconhecida'
+        version: cleanVersion || 'desconhecida'
       });
     });
   });
